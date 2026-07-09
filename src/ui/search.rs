@@ -22,13 +22,17 @@ use ratatui::{
 /// Displays a search input bar with the current query.
 /// Highlights when in search mode or on Search tab.
 /// Shows search_query_global when on Search tab, otherwise shows search_query.
+/// On the Search tab this is a YouTube search; elsewhere it filters the
+/// current list, so it is labeled "Filter" to disambiguate the two.
 pub fn render_search(app: &App, area: Rect, buf: &mut Buffer) {
     let is_active = app.mode == crate::app::UiMode::Search;
     let is_search_tab = app.active_tab() == crate::app::Tab::Search;
-    let prompt = if is_active || is_search_tab {
-        "Search: "
+    let prompt = if is_search_tab {
+        "Search YouTube (Enter to search): "
+    } else if is_active {
+        "Filter: "
     } else {
-        "Search (press '/'): "
+        "Filter (press '/'): "
     };
 
     // Show search_query_global when on Search tab, otherwise show search_query
@@ -56,7 +60,7 @@ pub fn render_search(app: &App, area: Rect, buf: &mut Buffer) {
 
     let paragraph = Paragraph::new(line).block(
         Block::default()
-            .title("Search")
+            .title(if is_search_tab { "Search" } else { "Filter" })
             .borders(Borders::ALL)
             .style(if is_active || is_search_tab {
                 Style::default().fg(Color::Yellow)

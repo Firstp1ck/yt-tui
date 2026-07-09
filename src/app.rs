@@ -2,10 +2,14 @@
 //!
 //! Manages video list, selection, search, filters, and UI mode.
 
-use crate::config::FilterSettings;
+use crate::config::{Config, FilterSettings};
 use crate::history::History;
-use crate::youtube::Video;
+use crate::youtube::{RecommendedFeed, Video};
 use std::cmp;
+use std::time::{Duration, Instant};
+
+/// How long a status message stays visible before the keybinding hints return.
+pub const STATUS_TTL: Duration = Duration::from_secs(6);
 
 /// Application state and UI mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,8 +79,18 @@ pub struct App {
     pub history_videos: Vec<Video>,
     /// Search query for platform search (separate from filter search)
     pub search_query_global: String,
+    /// Query used for the most recently started platform search
+    pub last_search_query: Option<String>,
     /// Pending search task handle (for non-blocking search)
     pub search_task: Option<tokio::task::JoinHandle<anyhow::Result<Vec<Video>>>>,
+    /// Pending history fetch task handle (for non-blocking history loading)
+    pub history_task: Option<tokio::task::JoinHandle<anyhow::Result<Vec<Video>>>>,
+    /// Pending recommendations fetch task handle (for non-blocking startup/refresh)
+    pub recommend_task: Option<tokio::task::JoinHandle<anyhow::Result<RecommendedFeed>>>,
+    /// Whether the History tab needs a refetch (new videos watched this session)
+    pub history_dirty: bool,
+    /// When the current status message was set (for auto-expiry)
+    status_set_at: Option<Instant>,
 }
 
 impl App {
@@ -84,19 +98,19 @@ impl App {
     ///
     /// # Arguments
     /// * `history` - History tracker instance
-    /// * `hide_watched` - Whether to hide watched videos by default
+    /// * `config` - Application configuration (default filters, hide-watched)
     ///
     /// # Returns
     /// * `App` - New application state
-    pub fn new(history: History, hide_watched: bool) -> Self {
+    pub fn new(history: History, config: &Config) -> Self {
         Self {
             all_videos: Vec::new(),
             filtered_videos: Vec::new(),
             selected_index: 0,
             search_query: String::new(),
-            filters: FilterSettings::default(),
+            filters: config.default_filters.clone(),
             mode: UiMode::List,
-            hide_watched,
+            hide_watched: config.hide_watched,
             history,
             status_message: None,
             sort_mode: SortMode::Date,
@@ -104,7 +118,12 @@ impl App {
             search_results: Vec::new(),
             history_videos: Vec::new(),
             search_query_global: String::new(),
+            last_search_query: None,
             search_task: None,
+            history_task: None,
+            recommend_task: None,
+            history_dirty: false,
+            status_set_at: None,
         }
     }
 
@@ -196,15 +215,15 @@ impl App {
         match self.sort_mode {
             SortMode::Date => {
                 // Sort by upload date (newest first)
-                videos.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+                videos.sort_by_key(|v| cmp::Reverse(v.published_at));
             }
             SortMode::Views => {
                 // Sort by view count (highest first)
-                videos.sort_by(|a, b| b.view_count.cmp(&a.view_count));
+                videos.sort_by_key(|v| cmp::Reverse(v.view_count));
             }
             SortMode::UploadDate => {
                 // Sort by upload date (oldest first)
-                videos.sort_by(|a, b| a.published_at.cmp(&b.published_at));
+                videos.sort_by_key(|v| v.published_at);
             }
             SortMode::Creator => {
                 // Sort by creator/channel name (alphabetical)
@@ -241,18 +260,10 @@ impl App {
         }
     }
 
-    /// Get the currently selected video.
-    ///
-    /// # Returns
-    /// * `Option<&Video>` - Selected video or None if list is empty
-    ///
-    /// # Deprecated
-    /// Use `selected_video_from_tab()` instead for tab-aware selection.
     /// Move selection up.
     ///
     /// # Details
     /// Decrements selected index, wrapping to bottom if at top.
-    /// Updates scroll offset to keep selection centered.
     /// Works with the current tab's video list.
     pub fn move_up(&mut self) {
         let list = self.get_current_video_list();
@@ -264,14 +275,12 @@ impl App {
         } else {
             self.selected_index -= 1;
         }
-        self.update_scroll_offset();
     }
 
     /// Move selection down.
     ///
     /// # Details
     /// Increments selected index, wrapping to top if at bottom.
-    /// Updates scroll offset to keep selection centered.
     /// Works with the current tab's video list.
     pub fn move_down(&mut self) {
         let list = self.get_current_video_list();
@@ -279,19 +288,30 @@ impl App {
             return;
         }
         self.selected_index = (self.selected_index + 1) % list.len();
-        self.update_scroll_offset();
     }
 
-    /// Update scroll offset to keep selection centered in the view.
-    ///
-    /// # Details
-    /// Calculates the scroll offset needed to center the selected item.
-    /// This is called automatically when selection changes.
-    /// The actual scroll offset is calculated in the render function based on available height.
-    #[allow(dead_code)] // Scroll offset is calculated in render function, not stored
-    pub fn update_scroll_offset(&mut self) {
-        // Scroll offset is calculated dynamically in the render function
-        // based on the actual available height, so we don't need to store it
+    /// Move selection up by `steps` items (no wrapping).
+    pub fn move_up_by(&mut self, steps: usize) {
+        self.selected_index = self.selected_index.saturating_sub(steps.max(1));
+    }
+
+    /// Move selection down by `steps` items (no wrapping).
+    pub fn move_down_by(&mut self, steps: usize) {
+        let len = self.get_current_video_list().len();
+        if len == 0 {
+            return;
+        }
+        self.selected_index = cmp::min(self.selected_index + steps.max(1), len - 1);
+    }
+
+    /// Move selection to the first item.
+    pub fn move_to_top(&mut self) {
+        self.selected_index = 0;
+    }
+
+    /// Move selection to the last item.
+    pub fn move_to_bottom(&mut self) {
+        self.selected_index = self.get_current_video_list().len().saturating_sub(1);
     }
 
     /// Add a character to the search query.
@@ -323,7 +343,6 @@ impl App {
     ///
     /// # Details
     /// Clears search and applies filters.
-    #[allow(dead_code)] // Useful for future UI features (e.g., clear button)
     pub fn clear_search(&mut self) {
         self.search_query.clear();
         self.apply_filters();
@@ -344,12 +363,26 @@ impl App {
     /// * `message` - Status message to display
     pub fn set_status(&mut self, message: String) {
         self.status_message = Some(message);
+        self.status_set_at = Some(Instant::now());
     }
 
     /// Clear status message.
-    #[allow(dead_code)] // Useful for auto-clearing status messages after timeout
     pub fn clear_status(&mut self) {
         self.status_message = None;
+        self.status_set_at = None;
+    }
+
+    /// Clear the status message once it has been shown for `STATUS_TTL`.
+    ///
+    /// # Details
+    /// Called from the event loop each tick so the keybinding hints reappear
+    /// after transient messages instead of the first status sticking forever.
+    pub fn expire_status(&mut self) {
+        if let Some(set_at) = self.status_set_at
+            && set_at.elapsed() >= STATUS_TTL
+        {
+            self.clear_status();
+        }
     }
 
     /// Mark selected video as watched.
@@ -362,6 +395,8 @@ impl App {
         if let Some(video) = self.selected_video_from_tab() {
             let video_id = video.id.clone();
             self.history.mark_watched(&video_id);
+            // The History tab needs a refetch to include this video
+            self.history_dirty = true;
             if self.hide_watched && self.active_tab == Tab::CurrentView {
                 self.apply_filters();
             }
@@ -374,10 +409,19 @@ impl App {
     /// * `tab` - Tab to switch to
     ///
     /// # Details
-    /// Switches the active tab and resets selected index.
+    /// Switches the active tab and resets selected index. Selecting the
+    /// already-active tab is a no-op (keeps the current selection).
+    /// Re-applies filters when entering CurrentView so filter/sort changes
+    /// made on other tabs take effect.
     pub fn switch_tab(&mut self, tab: Tab) {
+        if self.active_tab == tab {
+            return;
+        }
         self.active_tab = tab;
         self.selected_index = 0;
+        if tab == Tab::CurrentView {
+            self.apply_filters();
+        }
     }
 
     /// Get the currently active tab.
@@ -412,10 +456,14 @@ impl App {
     /// * `videos` - Videos from search
     ///
     /// # Details
-    /// Stores search results and resets selected index.
+    /// Stores search results. Only resets the selected index when the Search
+    /// tab is active, so a completing search doesn't yank the selection on
+    /// another tab.
     pub fn set_search_results(&mut self, videos: Vec<Video>) {
         self.search_results = videos;
-        self.selected_index = 0;
+        if self.active_tab == Tab::Search {
+            self.selected_index = 0;
+        }
     }
 
     /// Set history videos.
@@ -424,10 +472,15 @@ impl App {
     /// * `videos` - Videos from history
     ///
     /// # Details
-    /// Stores history videos and resets selected index.
+    /// Stores history videos. Only resets the selected index when the History
+    /// tab is active, so a completing fetch doesn't yank the selection on
+    /// another tab.
     pub fn set_history_videos(&mut self, videos: Vec<Video>) {
         self.history_videos = videos;
-        self.selected_index = 0;
+        self.history_dirty = false;
+        if self.active_tab == Tab::History {
+            self.selected_index = 0;
+        }
     }
 
     /// Get the currently selected video from the active tab's list.
@@ -449,6 +502,14 @@ mod tests {
     use crate::youtube::Video;
     use chrono::Utc;
 
+    fn test_app(history: History, hide_watched: bool) -> App {
+        let config = Config {
+            hide_watched,
+            ..Config::default()
+        };
+        App::new(history, &config)
+    }
+
     fn create_test_video(id: &str, title: &str, channel: &str) -> Video {
         Video::new(
             id.to_string(),
@@ -466,7 +527,7 @@ mod tests {
     #[test]
     fn test_app_new() {
         let history = History::default();
-        let app = App::new(history, false);
+        let app = test_app(history, false);
         assert_eq!(app.all_videos.len(), 0);
         assert_eq!(app.selected_index, 0);
         assert_eq!(app.mode, UiMode::List);
@@ -475,7 +536,7 @@ mod tests {
     #[test]
     fn test_app_set_videos() {
         let history = History::default();
-        let mut app = App::new(history, false);
+        let mut app = test_app(history, false);
         let videos = vec![
             create_test_video("1", "Video 1", "Channel 1"),
             create_test_video("2", "Video 2", "Channel 2"),
@@ -488,7 +549,7 @@ mod tests {
     #[test]
     fn test_app_search_filter() {
         let history = History::default();
-        let mut app = App::new(history, false);
+        let mut app = test_app(history, false);
         let videos = vec![
             create_test_video("1", "Rust Tutorial", "Channel 1"),
             create_test_video("2", "Python Guide", "Channel 2"),
@@ -504,7 +565,7 @@ mod tests {
     #[test]
     fn test_app_move_selection() {
         let history = History::default();
-        let mut app = App::new(history, false);
+        let mut app = test_app(history, false);
         let videos = vec![
             create_test_video("1", "Video 1", "Channel 1"),
             create_test_video("2", "Video 2", "Channel 2"),
@@ -527,7 +588,7 @@ mod tests {
     fn test_app_hide_watched() {
         let mut history = History::default();
         history.mark_watched("1");
-        let mut app = App::new(history, true);
+        let mut app = test_app(history, true);
         let videos = vec![
             create_test_video("1", "Video 1", "Channel 1"),
             create_test_video("2", "Video 2", "Channel 2"),

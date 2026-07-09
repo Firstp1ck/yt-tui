@@ -94,6 +94,10 @@ The configuration file supports JSONC format (JSON with comments). Available opt
   - `after_date`: Filter videos after this date (RFC3339 format)
 - `hide_watched`: Whether to hide watched videos by default
 - `history_path`: Path to the history file (relative to config directory or absolute)
+- `max_video_height`: Maximum video height in pixels requested from yt-dlp when playing (default: 1080)
+
+The `YT_API_KEY` environment variable, when set, overrides `api_key` from the
+config file — useful if you prefer to keep secrets out of dotfiles.
 
 ## Usage
 
@@ -112,15 +116,20 @@ The application will:
 ### Keyboard Shortcuts
 
 #### General Navigation
-- `q`, `Q`, or `Esc` - Quit the application
+- `q`, `Q`, or `Ctrl+C` - Quit the application (`Esc` clears the filter/status instead of quitting)
 - `↑` / `k` - Move selection up
 - `↓` / `j` - Move selection down
+- `PageUp` / `PageDown` - Move a full page
+- `Ctrl+U` / `Ctrl+D` - Move half a page
+- `g` / `Home` - Jump to the top, `G` / `End` - Jump to the bottom
 - `Enter` - Play selected video
-- `Ctrl+C` - Quit the application
+- `r` - Refresh the current tab (recommendations, search, or history)
+- `1` / `2` / `3` or `Tab` / `Shift+Tab` - Switch tabs
 
-#### Search Mode (press `/`)
-- Type to search videos by title, channel, or description
-- `Enter` or `Esc` - Exit search mode
+#### Filter Mode (press `/`)
+- Type to filter the current list by title, channel, or description
+- `Ctrl+U` - Clear the filter
+- `Enter` or `Esc` - Exit filter mode
 - `Backspace` - Delete last character
 
 #### Filters Mode (press `f`)
@@ -129,15 +138,22 @@ The application will:
 - `Esc` or `f` - Exit filters mode
 
 #### List Mode
-- `/` - Enter search mode
+- `/` - Enter filter mode (filters the current list)
 - `f` - Enter filters mode
 - `h` - Toggle hide watched videos
 - `s` - Cycle through sort modes
 
+#### Search Tab (press `2`)
+- Type your query and press `Enter` to search YouTube
+- `Enter` (with unchanged query) or `Alt+Enter` - Play the selected result
+- `Esc` or `Ctrl+U` - Clear the query, `Ctrl+W` - Delete the last word
+- Arrow keys / `PageUp` / `PageDown` navigate the results while typing
+
 ### Mouse Support
 
 - **Scroll Up/Down** - Navigate through the video list
-- **Left Click** - Select and play a video
+- **Left Click** - Select a video; click the selected video again to play it
+- **Click on a tab** - Switch tabs
 
 ### Sort Modes
 
@@ -159,10 +175,9 @@ Each video is displayed with the following information:
 
 ## Video Playback
 
-Videos are played using MPV with automatic configuration:
-- **Wayland**: Uses PipeWire, PulseAudio, or ALSA for audio
-- **X11**: Uses PulseAudio, ALSA, or auto-detection for audio
-- **Video Output**: Automatically selects the best video output driver for your system
+Videos are played using MPV, which auto-detects the best video/audio outputs
+for your system (your own `mpv.conf` settings are respected). The stream
+quality is capped by the `max_video_height` config option (default 1080).
 
 The application automatically marks videos as watched when you play them.
 

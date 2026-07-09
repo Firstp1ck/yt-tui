@@ -82,7 +82,14 @@ impl Video {
     ///
     /// # Returns
     /// * `String` - Formatted duration string
+    ///
+    /// # Details
+    /// A duration of 0 indicates a live stream or premiere (YouTube reports "P0D"),
+    /// so "LIVE" is shown instead of "00:00".
     pub fn format_duration(&self) -> String {
+        if self.duration == 0 {
+            return "LIVE".to_string();
+        }
         let hours = self.duration / 3600;
         let minutes = (self.duration % 3600) / 60;
         let seconds = self.duration % 60;
@@ -97,9 +104,11 @@ impl Video {
     /// Format view count with K/M suffixes.
     ///
     /// # Returns
-    /// * `String` - Formatted view count
+    /// * `String` - Formatted view count ("–" when the count is missing/zero)
     pub fn format_views(&self) -> String {
-        if self.view_count >= 1_000_000 {
+        if self.view_count == 0 {
+            "–".to_string()
+        } else if self.view_count >= 1_000_000 {
             format!("{:.1}M", self.view_count as f64 / 1_000_000.0)
         } else if self.view_count >= 1_000 {
             format!("{:.1}K", self.view_count as f64 / 1_000.0)
@@ -198,13 +207,43 @@ pub struct ApiStatistics {
 }
 
 /// Activity item from activities.list (for recommendations).
+///
+/// Note: in the Activity resource, `contentDetails` is a top-level sibling of
+/// `snippet`, not nested inside it.
 #[derive(Debug, Deserialize)]
 pub struct ApiActivityItem {
     /// Activity ID
     #[allow(dead_code)] // Part of API response structure, may be used for debugging
     pub id: String,
     /// Snippet
+    #[allow(dead_code)] // Part of API response structure, may be used for filtering/sorting
     pub snippet: ApiActivitySnippet,
+    /// Content details carrying the referenced video, keyed by activity type
+    #[serde(rename = "contentDetails")]
+    pub content_details: Option<ApiActivityContentDetails>,
+}
+
+impl ApiActivityItem {
+    /// Extract the video ID referenced by this activity, regardless of activity type.
+    ///
+    /// # Returns
+    /// * `Option<String>` - Video ID if the activity references a video
+    pub fn video_id(&self) -> Option<String> {
+        let details = self.content_details.as_ref()?;
+        if let Some(rec) = &details.recommendation {
+            return rec.resource_id.video_id.clone();
+        }
+        if let Some(upload) = &details.upload {
+            return Some(upload.video_id.clone());
+        }
+        if let Some(item) = &details.playlist_item {
+            return item.resource_id.video_id.clone();
+        }
+        if let Some(like) = &details.like {
+            return like.resource_id.video_id.clone();
+        }
+        None
+    }
 }
 
 /// Activity snippet.
@@ -219,15 +258,21 @@ pub struct ApiActivitySnippet {
     #[allow(dead_code)]
     // Part of API response structure, may be used for filtering activity types
     pub activity_type: String,
-    /// Video details (if type is "recommendation")
-    pub content_details: Option<ApiActivityContentDetails>,
 }
 
-/// Activity content details.
-#[derive(Debug, Deserialize)]
+/// Activity content details, keyed by activity type.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
 pub struct ApiActivityContentDetails {
     /// Recommendation details
     pub recommendation: Option<ApiRecommendationDetails>,
+    /// Upload details
+    pub upload: Option<ApiUploadDetails>,
+    /// Playlist item details
+    #[serde(rename = "playlistItem")]
+    pub playlist_item: Option<ApiResourceIdWrapper>,
+    /// Like details
+    pub like: Option<ApiResourceIdWrapper>,
 }
 
 /// Recommendation details.
@@ -242,33 +287,49 @@ pub struct ApiRecommendationDetails {
     pub reason: Option<String>,
 }
 
-/// Resource ID (video ID).
+/// Upload activity details.
 #[derive(Debug, Deserialize)]
-pub struct ApiResourceId {
-    /// Video ID
+pub struct ApiUploadDetails {
+    /// Video ID of the uploaded video
     #[serde(rename = "videoId")]
     pub video_id: String,
 }
 
-impl TryFrom<ApiVideoItem> for Video {
-    type Error = anyhow::Error;
+/// Wrapper for activity types that carry a `resourceId` (playlistItem, like, etc.).
+#[derive(Debug, Deserialize)]
+pub struct ApiResourceIdWrapper {
+    /// Resource ID of the referenced video
+    #[serde(rename = "resourceId")]
+    pub resource_id: ApiResourceId,
+}
 
+/// Resource ID (video ID).
+#[derive(Debug, Deserialize)]
+pub struct ApiResourceId {
+    /// Video ID (absent when the resource is not a video)
+    #[serde(rename = "videoId")]
+    pub video_id: Option<String>,
+}
+
+impl From<ApiVideoItem> for Video {
     /// Convert API video item to Video.
     ///
     /// # Arguments
     /// * `item` - API video item
     ///
     /// # Returns
-    /// * `Result<Video>` - Converted video or error
+    /// * `Video` - Converted video
     ///
     /// # Details
     /// Parses duration from ISO 8601 format (PT4M13S) to seconds.
-    fn try_from(item: ApiVideoItem) -> Result<Self, Self::Error> {
+    /// Unparsable or absent durations (e.g. "P0D" for live streams) become 0
+    /// and unparsable dates become the Unix epoch, so a malformed field never
+    /// drops the whole video from the results.
+    fn from(item: ApiVideoItem) -> Self {
         let duration = item
             .content_details
             .and_then(|cd| cd.duration)
-            .map(parse_duration)
-            .transpose()?
+            .and_then(|d| parse_duration(d).ok())
             .unwrap_or(0);
 
         let view_count = item
@@ -278,8 +339,8 @@ impl TryFrom<ApiVideoItem> for Video {
             .unwrap_or(0);
 
         let published_at = DateTime::parse_from_rfc3339(&item.snippet.published_at)
-            .map_err(|e| anyhow::anyhow!("Failed to parse published date: {}", e))?
-            .with_timezone(&Utc);
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
 
         let thumbnail_url = item
             .snippet
@@ -290,7 +351,7 @@ impl TryFrom<ApiVideoItem> for Video {
             .map(|t| t.url)
             .unwrap_or_default();
 
-        Ok(Video::new(
+        Video::new(
             item.id,
             item.snippet.title,
             item.snippet.channel_title,
@@ -300,7 +361,7 @@ impl TryFrom<ApiVideoItem> for Video {
             published_at,
             thumbnail_url,
             view_count,
-        ))
+        )
     }
 }
 
@@ -311,14 +372,21 @@ impl TryFrom<ApiVideoItem> for Video {
 ///
 /// # Returns
 /// * `Result<u64>` - Duration in seconds or error
+///
+/// # Details
+/// Handles day components (P1DT2H) and "P0D" (live streams/premieres → 0).
 fn parse_duration(duration: String) -> anyhow::Result<u64> {
-    // Format: PT4M13S (Period Time, 4 Minutes, 13 Seconds)
+    // Format: PT4M13S (Period Time, 4 Minutes, 13 Seconds), optionally with days (P1DT2H)
     let mut seconds = 0u64;
     let mut current_num = String::new();
 
     for ch in duration.chars() {
         match ch {
             'P' | 'T' => continue,
+            'D' => {
+                seconds += current_num.parse::<u64>()? * 86400;
+                current_num.clear();
+            }
             'H' => {
                 seconds += current_num.parse::<u64>()? * 3600;
                 current_num.clear();
@@ -349,6 +417,12 @@ mod tests {
         assert_eq!(parse_duration("PT1H30M".to_string()).unwrap(), 5400);
         assert_eq!(parse_duration("PT30S".to_string()).unwrap(), 30);
         assert_eq!(parse_duration("PT2H15M30S".to_string()).unwrap(), 8130);
+        // Live streams/premieres report "P0D"
+        assert_eq!(parse_duration("P0D".to_string()).unwrap(), 0);
+        // Durations can contain a day component
+        assert_eq!(parse_duration("P1DT2H".to_string()).unwrap(), 93600);
+        // Invalid formats still error (converted to 0 by the caller)
+        assert!(parse_duration("garbage".to_string()).is_err());
     }
 
     #[test]
@@ -378,6 +452,19 @@ mod tests {
             1000,
         );
         assert_eq!(video_long.format_duration(), "02:15:30");
+
+        let video_live = Video::new(
+            "test".to_string(),
+            "Test".to_string(),
+            "Channel".to_string(),
+            "channel_id".to_string(),
+            "Description".to_string(),
+            0,
+            Utc::now(),
+            "thumb".to_string(),
+            1000,
+        );
+        assert_eq!(video_live.format_duration(), "LIVE");
     }
 
     #[test]

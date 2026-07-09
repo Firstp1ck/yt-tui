@@ -5,5 +5,5 @@
 pub mod client;
 pub mod models;
 
-pub use client::YouTubeClient;
+pub use client::{RecommendedFeed, YouTubeClient};
 pub use models::Video;

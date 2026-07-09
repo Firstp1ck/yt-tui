@@ -11,6 +11,33 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Widget},
 };
 
+/// Number of content lines the filters widget will render for the current state.
+///
+/// Used by the layout to auto-size the filters pane instead of reserving a
+/// fixed number of rows.
+///
+/// # Arguments
+/// * `app` - Application state
+///
+/// # Returns
+/// * `u16` - Content line count (excluding borders)
+pub fn filter_line_count(app: &App) -> u16 {
+    let mut count = 2; // Hide Watched + Sort lines are always shown
+    if app.filters.channel.is_some() {
+        count += 1;
+    }
+    if app.filters.min_duration.is_some() || app.filters.max_duration.is_some() {
+        count += 1;
+    }
+    if app.filters.after_date.is_some() {
+        count += 1;
+    }
+    if app.mode == crate::app::UiMode::Filters {
+        count += 1; // Instruction line
+    }
+    count
+}
+
 /// Render the filters widget.
 ///
 /// # Arguments

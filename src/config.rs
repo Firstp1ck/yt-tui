@@ -31,6 +31,8 @@ pub struct Config {
     pub hide_watched: bool,
     /// History file path (relative to config dir or absolute)
     pub history_path: String,
+    /// Maximum video height (in pixels) requested from yt-dlp when playing
+    pub max_video_height: u32,
 }
 
 impl Default for Config {
@@ -44,6 +46,7 @@ impl Default for Config {
             default_filters: FilterSettings::default(),
             hide_watched: false,
             history_path: "history.json".to_string(),
+            max_video_height: 1080,
         }
     }
 }
@@ -78,6 +81,7 @@ impl Config {
     /// 3. `~/.config/yt-tui/config.jsonc`
     ///
     /// If no config file exists, returns default configuration.
+    /// The `YT_API_KEY` environment variable, when set, overrides the configured API key.
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let config_path = if let Some(p) = path {
             p.to_path_buf()
@@ -85,39 +89,25 @@ impl Config {
             Self::default_config_path()?
         };
 
-        if !config_path.exists() {
-            return Ok(Self::default());
+        let mut config = if config_path.exists() {
+            let content = fs::read_to_string(&config_path).with_context(|| {
+                format!("Failed to read config file: {}", config_path.display())
+            })?;
+
+            // JSON5 is a superset of JSONC: handles // and /* */ comments,
+            // trailing commas, and reports line/column on parse errors.
+            json5::from_str::<Config>(&content).with_context(|| {
+                format!("Failed to parse config file: {}", config_path.display())
+            })?
+        } else {
+            Self::default()
+        };
+
+        if let Ok(key) = std::env::var("YT_API_KEY")
+            && !key.is_empty()
+        {
+            config.api_key = key;
         }
-
-        let content = fs::read_to_string(&config_path)
-            .with_context(|| format!("Failed to read config file: {}", config_path.display()))?;
-
-        // Parse JSONC (JSON with comments)
-        // Strip // style comments manually
-        let json_content: String = content
-            .lines()
-            .map(|line| {
-                // Remove // comments (but preserve // in strings)
-                if let Some(comment_pos) = line.find("//") {
-                    // Check if // is inside a string (simplified - doesn't handle escaped quotes)
-                    let before_comment = &line[..comment_pos];
-                    let quote_count = before_comment.matches('"').count();
-                    if quote_count % 2 == 0 {
-                        // Not inside a string, remove comment
-                        line[..comment_pos].trim_end()
-                    } else {
-                        // Inside a string, keep as is
-                        line
-                    }
-                } else {
-                    line
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let config: Config =
-            serde_json::from_str(&json_content).with_context(|| "Failed to deserialize config")?;
 
         Ok(config)
     }
@@ -132,6 +122,8 @@ impl Config {
     ///
     /// # Details
     /// Creates config directory if it doesn't exist.
+    /// Writes to a temporary file and renames it into place so a crash
+    /// mid-write cannot corrupt the existing config.
     #[allow(dead_code)] // Useful for saving config changes from within the app
     pub fn save(&self, path: Option<&Path>) -> Result<()> {
         let config_path = if let Some(p) = path {
@@ -149,8 +141,11 @@ impl Config {
 
         let json = serde_json::to_string_pretty(self).context("Failed to serialize config")?;
 
-        fs::write(&config_path, json)
-            .with_context(|| format!("Failed to write config file: {}", config_path.display()))?;
+        let tmp_path = config_path.with_extension("jsonc.tmp");
+        fs::write(&tmp_path, json)
+            .with_context(|| format!("Failed to write config file: {}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &config_path)
+            .with_context(|| format!("Failed to replace config file: {}", config_path.display()))?;
 
         Ok(())
     }
@@ -228,8 +223,9 @@ mod tests {
 
         let jsonc_content = r#"{
             // API key for YouTube Data API v3
-            "api_key": "test_key",
-            "hide_watched": true
+            "api_key": "test_key", // trailing comment with "quotes"
+            /* block comments are supported too */
+            "hide_watched": true,
         }"#;
 
         fs::write(&config_path, jsonc_content).unwrap();

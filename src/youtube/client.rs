@@ -5,8 +5,29 @@
 use crate::config::Config;
 use crate::youtube::models::{ApiActivityItem, ApiResponse, ApiVideoItem, Video};
 use anyhow::{Context, Result};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
+
+/// OAuth2 credentials needed to refresh an expired access token.
+#[derive(Debug, Clone)]
+struct OAuthRefresh {
+    /// OAuth2 client ID
+    client_id: String,
+    /// OAuth2 client secret
+    client_secret: String,
+    /// OAuth2 refresh token
+    refresh_token: String,
+}
+
+/// Result of fetching the recommended feed.
+#[derive(Debug)]
+pub struct RecommendedFeed {
+    /// Fetched videos (personalized if OAuth worked, trending otherwise)
+    pub videos: Vec<Video>,
+    /// Warning describing why the personalized fetch fell back to trending
+    pub oauth_warning: Option<String>,
+}
 
 /// YouTube Data API v3 client.
 ///
@@ -17,8 +38,10 @@ pub struct YouTubeClient {
     client: Client,
     /// API key for authentication
     api_key: String,
-    /// OAuth2 access token (if available)
-    access_token: Option<String>,
+    /// OAuth2 access token (if available), refreshed in place when expired
+    access_token: Arc<RwLock<Option<String>>>,
+    /// Credentials for refreshing the access token (if configured)
+    oauth_refresh: Option<OAuthRefresh>,
     /// Base URL for YouTube Data API
     base_url: String,
 }
@@ -47,12 +70,91 @@ impl YouTubeClient {
             .build()
             .context("Failed to create HTTP client")?;
 
+        let oauth_refresh = match (
+            &config.oauth_client_id,
+            &config.oauth_client_secret,
+            &config.oauth_refresh_token,
+        ) {
+            (Some(client_id), Some(client_secret), Some(refresh_token)) => Some(OAuthRefresh {
+                client_id: client_id.clone(),
+                client_secret: client_secret.clone(),
+                refresh_token: refresh_token.clone(),
+            }),
+            _ => None,
+        };
+
         Ok(Self {
             client,
             api_key: config.api_key.clone(),
-            access_token: config.oauth_access_token.clone(),
+            access_token: Arc::new(RwLock::new(config.oauth_access_token.clone())),
+            oauth_refresh,
             base_url: "https://www.googleapis.com/youtube/v3".to_string(),
         })
+    }
+
+    /// Whether OAuth credentials are available for personalized requests.
+    fn has_oauth(&self) -> bool {
+        self.access_token
+            .read()
+            .map(|t| t.is_some())
+            .unwrap_or(false)
+            || self.oauth_refresh.is_some()
+    }
+
+    /// Refresh the OAuth2 access token using the stored refresh token.
+    ///
+    /// # Returns
+    /// * `Result<String>` - New access token or error
+    ///
+    /// # Details
+    /// Google access tokens expire after ~1 hour; this exchanges the refresh
+    /// token for a new access token and stores it for subsequent requests.
+    async fn refresh_access_token(&self) -> Result<String> {
+        let oauth = self
+            .oauth_refresh
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("No OAuth refresh credentials configured"))?;
+
+        let params = [
+            ("client_id", oauth.client_id.as_str()),
+            ("client_secret", oauth.client_secret.as_str()),
+            ("refresh_token", oauth.refresh_token.as_str()),
+            ("grant_type", "refresh_token"),
+        ];
+
+        let response = self
+            .client
+            .post("https://oauth2.googleapis.com/token")
+            .form(&params)
+            .send()
+            .await
+            .context("Failed to request OAuth token refresh")?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let error_text = response.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!(
+                "OAuth token refresh failed ({}): {}",
+                status,
+                error_text
+            ));
+        }
+
+        #[derive(serde::Deserialize)]
+        struct TokenResponse {
+            access_token: String,
+        }
+
+        let token: TokenResponse = response
+            .json()
+            .await
+            .context("Failed to parse OAuth token response")?;
+
+        if let Ok(mut guard) = self.access_token.write() {
+            *guard = Some(token.access_token.clone());
+        }
+
+        Ok(token.access_token)
     }
 
     /// Fetch recommended videos from YouTube.
@@ -61,22 +163,39 @@ impl YouTubeClient {
     /// * `max_results` - Maximum number of videos to fetch (default: 50)
     ///
     /// # Returns
-    /// * `Result<Vec<Video>>` - List of recommended videos or error
+    /// * `Result<RecommendedFeed>` - Videos plus an optional OAuth fallback warning
     ///
     /// # Details
-    /// Uses the activities.list endpoint with home channel to get recommendations.
-    /// If OAuth2 is available, uses authenticated requests for personalized recommendations.
-    /// Otherwise, falls back to search.list with trending videos.
-    pub async fn fetch_recommended_videos(&self, max_results: u32) -> Result<Vec<Video>> {
-        // Try to get personalized recommendations if OAuth is available
-        if self.access_token.is_some()
-            && let Ok(videos) = self.fetch_personalized_recommendations(max_results).await
-        {
-            return Ok(videos);
+    /// If OAuth2 is available, tries authenticated requests for personalized
+    /// recommendations first. On failure — or when the personalized feed comes
+    /// back empty — falls back to trending videos and reports why via
+    /// `oauth_warning` instead of failing silently.
+    pub async fn fetch_recommended_videos(&self, max_results: u32) -> Result<RecommendedFeed> {
+        let mut oauth_warning = None;
+
+        if self.has_oauth() {
+            match self.fetch_personalized_recommendations(max_results).await {
+                Ok(videos) if !videos.is_empty() => {
+                    return Ok(RecommendedFeed {
+                        videos,
+                        oauth_warning: None,
+                    });
+                }
+                Ok(_) => {
+                    oauth_warning =
+                        Some("OAuth feed returned no videos — showing trending".to_string());
+                }
+                Err(e) => {
+                    oauth_warning = Some(format!("OAuth fetch failed ({}) — showing trending", e));
+                }
+            }
         }
 
-        // Fallback to trending videos
-        self.fetch_trending_videos(max_results).await
+        let videos = self.fetch_trending_videos(max_results).await?;
+        Ok(RecommendedFeed {
+            videos,
+            oauth_warning,
+        })
     }
 
     /// Fetch personalized recommendations using activities.list.
@@ -89,14 +208,27 @@ impl YouTubeClient {
     ///
     /// # Details
     /// Requires OAuth2 authentication. Fetches activities from "home" channel.
+    /// Refreshes the access token once on a 401 response.
+    /// Note: the `home=true` parameter is deprecated by YouTube and may stop
+    /// returning results; callers must treat an empty result as fallback-worthy.
     async fn fetch_personalized_recommendations(&self, max_results: u32) -> Result<Vec<Video>> {
-        let access_token = self.access_token.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("OAuth access token required for personalized recommendations")
-        })?;
+        let mut access_token = {
+            let guard = self
+                .access_token
+                .read()
+                .map_err(|_| anyhow::anyhow!("Access token lock poisoned"))?;
+            guard.clone()
+        };
+
+        if access_token.is_none() {
+            access_token = Some(self.refresh_access_token().await?);
+        }
+        let mut access_token = access_token.expect("access token set above");
 
         let url = format!("{}/activities", self.base_url);
         let mut videos = Vec::new();
         let mut page_token: Option<String> = None;
+        let mut refreshed = false;
 
         loop {
             let mut params = vec![
@@ -112,13 +244,21 @@ impl YouTubeClient {
             let response = self
                 .client
                 .get(&url)
-                .bearer_auth(access_token)
+                .bearer_auth(&access_token)
                 .query(&params)
                 .send()
                 .await
                 .context("Failed to fetch activities from YouTube API")?;
 
             let status = response.status();
+
+            // Access token expired: refresh once and retry this page
+            if status == StatusCode::UNAUTHORIZED && !refreshed && self.oauth_refresh.is_some() {
+                access_token = self.refresh_access_token().await?;
+                refreshed = true;
+                continue;
+            }
+
             if !status.is_success() {
                 let error_text = response.text().await.unwrap_or_default();
                 return Err(anyhow::anyhow!(
@@ -133,22 +273,11 @@ impl YouTubeClient {
                 .await
                 .context("Failed to parse activities response")?;
 
-            // Extract video IDs from recommendations
+            // Extract video IDs from all video-bearing activity types
             let video_ids: Vec<String> = api_response
                 .items
                 .iter()
-                .filter_map(|activity| {
-                    activity
-                        .snippet
-                        .content_details
-                        .as_ref()?
-                        .recommendation
-                        .as_ref()?
-                        .resource_id
-                        .video_id
-                        .clone()
-                        .into()
-                })
+                .filter_map(|activity| activity.video_id())
                 .collect();
 
             if video_ids.is_empty() {
@@ -217,18 +346,7 @@ impl YouTubeClient {
             .await
             .context("Failed to parse trending videos response")?;
 
-        let mut videos = Vec::new();
-        for item in api_response.items {
-            match Video::try_from(item) {
-                Ok(video) => videos.push(video),
-                Err(e) => {
-                    eprintln!("Failed to parse video: {}", e);
-                    // Continue with other videos
-                }
-            }
-        }
-
-        Ok(videos)
+        Ok(api_response.items.into_iter().map(Video::from).collect())
     }
 
     /// Fetch detailed information for a list of video IDs.
@@ -278,15 +396,7 @@ impl YouTubeClient {
                 .await
                 .context("Failed to parse video details response")?;
 
-            for item in api_response.items {
-                match Video::try_from(item) {
-                    Ok(video) => all_videos.push(video),
-                    Err(e) => {
-                        eprintln!("Failed to parse video: {}", e);
-                        // Continue with other videos
-                    }
-                }
-            }
+            all_videos.extend(api_response.items.into_iter().map(Video::from));
         }
 
         Ok(all_videos)
@@ -401,5 +511,30 @@ mod tests {
             ..Config::default()
         };
         assert!(YouTubeClient::new(&config).is_ok());
+    }
+
+    #[test]
+    fn test_activity_content_details_is_top_level() {
+        // The Activity resource has contentDetails as a sibling of snippet
+        let json = r#"{
+            "id": "act1",
+            "snippet": {"publishedAt": "2024-01-01T00:00:00Z", "type": "recommendation"},
+            "contentDetails": {
+                "recommendation": {"resourceId": {"kind": "youtube#video", "videoId": "abc123"}}
+            }
+        }"#;
+        let item: ApiActivityItem = serde_json::from_str(json).unwrap();
+        assert_eq!(item.video_id(), Some("abc123".to_string()));
+    }
+
+    #[test]
+    fn test_activity_upload_video_id() {
+        let json = r#"{
+            "id": "act2",
+            "snippet": {"publishedAt": "2024-01-01T00:00:00Z", "type": "upload"},
+            "contentDetails": {"upload": {"videoId": "up456"}}
+        }"#;
+        let item: ApiActivityItem = serde_json::from_str(json).unwrap();
+        assert_eq!(item.video_id(), Some("up456".to_string()));
     }
 }

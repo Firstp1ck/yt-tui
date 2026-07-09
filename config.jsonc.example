@@ -27,6 +27,9 @@
     "hide_watched": false,
 
     // History file path (relative to config directory or absolute path)
-    "history_path": "history.json"
+    "history_path": "history.json",
+
+    // Maximum video height (in pixels) requested from yt-dlp when playing
+    "max_video_height": 1080
 }
 

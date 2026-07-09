@@ -12,7 +12,7 @@ serde_json = "1.0"
 tokio = { version = "1.40", features = ["full"] }
 dirs = "6.0.0"
 anyhow = "1.0"
-thiserror = "2.0"
+json5 = "1"
 chrono = { version = "0.4", features = ["serde"] }
 
 [dev-dependencies]
