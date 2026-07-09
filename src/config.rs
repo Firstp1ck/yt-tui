@@ -83,6 +83,23 @@ impl Config {
     /// If no config file exists, returns default configuration.
     /// The `YT_API_KEY` environment variable, when set, overrides the configured API key.
     pub fn load(path: Option<&Path>) -> Result<Self> {
+        Self::load_with_api_key_override(path, std::env::var("YT_API_KEY").ok())
+    }
+
+    /// Load configuration with an explicit API-key override.
+    ///
+    /// # Arguments
+    /// * `path` - Optional path to config file. If None, uses default location.
+    /// * `api_key_override` - Overrides the file's `api_key` when non-empty
+    ///   (production passes `YT_API_KEY`; tests pass a known value or None so
+    ///   they don't depend on the ambient environment)
+    ///
+    /// # Returns
+    /// * `Result<Config>` - Loaded configuration or error
+    fn load_with_api_key_override(
+        path: Option<&Path>,
+        api_key_override: Option<String>,
+    ) -> Result<Self> {
         let config_path = if let Some(p) = path {
             p.to_path_buf()
         } else {
@@ -103,7 +120,7 @@ impl Config {
             Self::default()
         };
 
-        if let Ok(key) = std::env::var("YT_API_KEY")
+        if let Some(key) = api_key_override
             && !key.is_empty()
         {
             config.api_key = key;
@@ -211,9 +228,33 @@ mod tests {
         config.save(Some(&config_path)).unwrap();
         assert!(config_path.exists());
 
-        let loaded = Config::load(Some(&config_path)).unwrap();
+        // Bypass the ambient environment so the test is deterministic even
+        // when YT_API_KEY is set in the shell/CI
+        let loaded = Config::load_with_api_key_override(Some(&config_path), None).unwrap();
         assert_eq!(loaded.api_key, "test_key");
         assert!(loaded.hide_watched);
+    }
+
+    #[test]
+    fn test_config_env_override_wins() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.jsonc");
+
+        let config = Config {
+            api_key: "file_key".to_string(),
+            ..Config::default()
+        };
+        config.save(Some(&config_path)).unwrap();
+
+        let loaded =
+            Config::load_with_api_key_override(Some(&config_path), Some("env_key".to_string()))
+                .unwrap();
+        assert_eq!(loaded.api_key, "env_key");
+
+        // An empty override is ignored
+        let loaded =
+            Config::load_with_api_key_override(Some(&config_path), Some(String::new())).unwrap();
+        assert_eq!(loaded.api_key, "file_key");
     }
 
     #[test]
@@ -230,7 +271,7 @@ mod tests {
 
         fs::write(&config_path, jsonc_content).unwrap();
 
-        let loaded = Config::load(Some(&config_path)).unwrap();
+        let loaded = Config::load_with_api_key_override(Some(&config_path), None).unwrap();
         assert_eq!(loaded.api_key, "test_key");
         assert!(loaded.hide_watched);
     }

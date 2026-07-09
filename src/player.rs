@@ -4,12 +4,14 @@
 
 use anyhow::{Context, Result};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::Sender;
 
 /// Open a YouTube video in MPV player.
 ///
 /// # Arguments
 /// * `video_url` - YouTube video URL (e.g., https://www.youtube.com/watch?v=VIDEO_ID)
 /// * `max_height` - Maximum video height (pixels) requested from yt-dlp
+/// * `error_notify` - Channel that receives a message if mpv exits with an error
 ///
 /// # Returns
 /// * `Result<()>` - Success or error
@@ -21,7 +23,9 @@ use std::process::{Command, Stdio};
 /// which is more reliable than forcing specific --vo/--ao combinations.
 /// stdout/stderr are redirected to null so mpv/yt-dlp log lines cannot corrupt
 /// the TUI, and the child is reaped in a background thread to avoid zombies.
-pub fn open_in_mpv(video_url: &str, max_height: u32) -> Result<()> {
+/// `Ok(())` only means mpv launched; a later failure (yt-dlp/network/format
+/// error) is reported asynchronously via `error_notify`.
+pub fn open_in_mpv(video_url: &str, max_height: u32, error_notify: Sender<String>) -> Result<()> {
     // Format preference: prefer merged streams (best), then try merging best video+audio
     let format_preference = format!(
         "best[height<=?{h}]/bestvideo[height<=?{h}]+bestaudio/best",
@@ -44,9 +48,15 @@ pub fn open_in_mpv(video_url: &str, max_height: u32) -> Result<()> {
             )
         })?;
 
-    // Reap the child in the background so finished players don't linger as zombies.
+    // Reap the child in the background so finished players don't linger as
+    // zombies, and report abnormal exits back to the UI.
+    let url = video_url.to_string();
     std::thread::spawn(move || {
-        let _ = child.wait();
+        if let Ok(status) = child.wait()
+            && !status.success()
+        {
+            let _ = error_notify.send(format!("mpv exited with an error ({}): {}", status, url));
+        }
     });
 
     Ok(())

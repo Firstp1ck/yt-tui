@@ -30,6 +30,9 @@ pub struct Video {
     pub view_count: u64,
     /// YouTube video URL
     pub url: String,
+    /// Whether this is a live stream or premiere (YouTube reports "P0D" duration)
+    #[serde(default)]
+    pub is_live: bool,
 }
 
 impl Video {
@@ -75,6 +78,7 @@ impl Video {
             thumbnail_url,
             view_count,
             url,
+            is_live: false,
         }
     }
 
@@ -84,11 +88,14 @@ impl Video {
     /// * `String` - Formatted duration string
     ///
     /// # Details
-    /// A duration of 0 indicates a live stream or premiere (YouTube reports "P0D"),
-    /// so "LIVE" is shown instead of "00:00".
+    /// Live streams and premieres (YouTube reports "P0D") show "LIVE"; a
+    /// missing or unparsable duration shows "–" instead of "00:00".
     pub fn format_duration(&self) -> String {
-        if self.duration == 0 {
+        if self.is_live {
             return "LIVE".to_string();
+        }
+        if self.duration == 0 {
+            return "–".to_string();
         }
         let hours = self.duration / 3600;
         let minutes = (self.duration % 3600) / 60;
@@ -242,6 +249,15 @@ impl ApiActivityItem {
         if let Some(like) = &details.like {
             return like.resource_id.video_id.clone();
         }
+        if let Some(favorite) = &details.favorite {
+            return favorite.resource_id.video_id.clone();
+        }
+        if let Some(comment) = &details.comment {
+            return comment.resource_id.video_id.clone();
+        }
+        if let Some(social) = &details.social {
+            return social.resource_id.video_id.clone();
+        }
         None
     }
 }
@@ -273,6 +289,12 @@ pub struct ApiActivityContentDetails {
     pub playlist_item: Option<ApiResourceIdWrapper>,
     /// Like details
     pub like: Option<ApiResourceIdWrapper>,
+    /// Favorite details
+    pub favorite: Option<ApiResourceIdWrapper>,
+    /// Comment details
+    pub comment: Option<ApiResourceIdWrapper>,
+    /// Social post details
+    pub social: Option<ApiResourceIdWrapper>,
 }
 
 /// Recommendation details.
@@ -326,9 +348,11 @@ impl From<ApiVideoItem> for Video {
     /// and unparsable dates become the Unix epoch, so a malformed field never
     /// drops the whole video from the results.
     fn from(item: ApiVideoItem) -> Self {
-        let duration = item
-            .content_details
-            .and_then(|cd| cd.duration)
+        let raw_duration = item.content_details.and_then(|cd| cd.duration);
+        // YouTube reports "P0D" specifically for live streams and premieres;
+        // a missing/unparsable duration is unknown, not live
+        let is_live = raw_duration.as_deref() == Some("P0D");
+        let duration = raw_duration
             .and_then(|d| parse_duration(d).ok())
             .unwrap_or(0);
 
@@ -351,7 +375,7 @@ impl From<ApiVideoItem> for Video {
             .map(|t| t.url)
             .unwrap_or_default();
 
-        Video::new(
+        let mut video = Video::new(
             item.id,
             item.snippet.title,
             item.snippet.channel_title,
@@ -361,7 +385,9 @@ impl From<ApiVideoItem> for Video {
             published_at,
             thumbnail_url,
             view_count,
-        )
+        );
+        video.is_live = is_live;
+        video
     }
 }
 
@@ -453,7 +479,8 @@ mod tests {
         );
         assert_eq!(video_long.format_duration(), "02:15:30");
 
-        let video_live = Video::new(
+        // Duration 0 without the live flag means unknown, not live
+        let video_unknown = Video::new(
             "test".to_string(),
             "Test".to_string(),
             "Channel".to_string(),
@@ -464,6 +491,10 @@ mod tests {
             "thumb".to_string(),
             1000,
         );
+        assert_eq!(video_unknown.format_duration(), "–");
+
+        let mut video_live = video_unknown.clone();
+        video_live.is_live = true;
         assert_eq!(video_live.format_duration(), "LIVE");
     }
 

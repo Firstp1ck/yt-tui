@@ -104,11 +104,13 @@ async fn main() -> anyhow::Result<()> {
     // Start the initial fetch in the background so the UI appears immediately
     spawn_recommend_fetch(&mut app, &youtube_client);
 
-    // Setup terminal with panic-safe restore
+    // Setup terminal with panic-safe restore. The guard is created before any
+    // later fallible setup call so a failure there still restores raw mode
+    // (restoring modes that were never entered is harmless).
     install_panic_hook();
     enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
     let _guard = TerminalGuard;
+    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
 
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -211,24 +213,34 @@ fn render_ui(f: &mut ratatui::Frame, app: &App, layout: &AppLayout) {
 /// # Arguments
 /// * `app` - Application state
 /// * `config` - Configuration
+/// * `player_errors` - Channel on which mpv exit failures are reported back
 ///
 /// # Returns
 /// * `Result<()>` - Success or error
-fn play_selected(app: &mut App, config: &Config) -> anyhow::Result<()> {
+///
+/// # Details
+/// mpv is spawned asynchronously, so success here only means it launched; if
+/// it later exits with an error, the message arrives on `player_errors` and is
+/// shown in the status bar by the event loop.
+fn play_selected(
+    app: &mut App,
+    config: &Config,
+    player_errors: &std::sync::mpsc::Sender<String>,
+) -> anyhow::Result<()> {
     let Some(video) = app.selected_video_from_tab() else {
         return Ok(());
     };
     let video_url = video.url.clone();
     let video_title = video.title.clone();
 
-    match open_in_mpv(&video_url, config.max_video_height) {
+    match open_in_mpv(&video_url, config.max_video_height, player_errors.clone()) {
         Ok(()) => {
             app.mark_selected_watched();
             let history_path = config.history_file_path()?;
             if let Err(e) = app.history.save(&history_path) {
                 app.set_status(format!("Failed to save history: {}", e));
             } else {
-                app.set_status(format!("Opened: {}", video_title));
+                app.set_status(format!("Playing: {}", video_title));
             }
         }
         Err(e) => {
@@ -282,6 +294,9 @@ fn spawn_history_fetch(app: &mut App, youtube_client: &YouTubeClient) {
         return;
     }
     app.set_status("Loading watch history...".to_string());
+    // Snapshot the generation so a fetch that races with new watches can be
+    // detected as stale when it completes
+    app.history_fetch_generation = app.history_generation;
     let recent: Vec<(String, String)> = watched_videos
         .into_iter()
         .take(HISTORY_FETCH_LIMIT)
@@ -300,10 +315,11 @@ fn spawn_history_fetch(app: &mut App, youtube_client: &YouTubeClient) {
 ///
 /// # Arguments
 /// * `app` - Application state
+/// * `youtube_client` - YouTube API client (to restart a stale history fetch)
 ///
 /// # Details
 /// Non-blocking: only awaits handles whose tasks have already finished.
-async fn poll_tasks(app: &mut App) {
+async fn poll_tasks(app: &mut App, youtube_client: &YouTubeClient) {
     // Platform search results
     if let Some(task) = &app.search_task
         && task.is_finished()
@@ -311,7 +327,10 @@ async fn poll_tasks(app: &mut App) {
     {
         match handle.await {
             Ok(Ok(videos)) => {
-                app.set_search_results(videos);
+                // Only one search runs at a time, so these results belong to
+                // the query recorded when the task was spawned
+                let query = app.last_search_query.clone();
+                app.set_search_results(videos, query);
                 app.set_status(format!("Found {} videos", app.search_results.len()));
             }
             Ok(Err(e)) => {
@@ -333,6 +352,13 @@ async fn poll_tasks(app: &mut App) {
                 let count = videos.len();
                 app.set_history_videos(videos);
                 app.set_status(format!("Loaded {} watched videos", count));
+                if app.history_fetch_generation == app.history_generation {
+                    app.history_dirty = false;
+                } else if app.active_tab() == Tab::History {
+                    // History changed while this fetch was in flight: the
+                    // result is already stale, fetch again for the fresh list
+                    spawn_history_fetch(app, youtube_client);
+                }
             }
             Ok(Err(e)) => {
                 app.set_status(format!("Failed to load history: {}", e));
@@ -409,6 +435,9 @@ async fn run_app(
     let mut list_area = Rect::default();
     let mut tabs_area = Rect::default();
 
+    // Channel on which the mpv reaper threads report playback failures
+    let (player_errors_tx, player_errors_rx) = std::sync::mpsc::channel::<String>();
+
     loop {
         // Auto-clear stale status messages so the keybinding hints reappear
         app.expire_status();
@@ -421,7 +450,12 @@ async fn run_app(
         })?;
 
         // Check for completed background tasks after rendering (non-blocking)
-        poll_tasks(app).await;
+        poll_tasks(app, youtube_client).await;
+
+        // Surface mpv failures that happened after launch
+        while let Ok(message) = player_errors_rx.try_recv() {
+            app.set_status(message);
+        }
 
         // Use non-blocking event polling with timeout to keep UI responsive
         if event::poll(Duration::from_millis(100))? {
@@ -452,18 +486,26 @@ async fn run_app(
                                     KeyCode::Enter => {
                                         // Alt+Enter always plays the selection
                                         if key.modifiers.contains(KeyModifiers::ALT) {
-                                            play_selected(app, config)?;
+                                            play_selected(app, config, &player_errors_tx)?;
                                         } else if !app.search_query_global.is_empty()
                                             && app.last_search_query.as_ref()
                                                 != Some(&app.search_query_global)
                                         {
                                             // Query changed since the last search: search
                                             spawn_search(app, youtube_client);
-                                        } else if !app.search_results.is_empty() {
-                                            // Query unchanged: Enter plays the selection
-                                            play_selected(app, config)?;
+                                        } else if app.search_task.is_some() {
+                                            // A search is in flight; the visible results
+                                            // are stale, so Enter must not play them
+                                            app.set_status("Searching YouTube...".to_string());
+                                        } else if !app.search_results.is_empty()
+                                            && app.search_results_query.as_ref()
+                                                == Some(&app.search_query_global)
+                                        {
+                                            // The shown results belong to the current
+                                            // query: Enter plays the selection
+                                            play_selected(app, config, &player_errors_tx)?;
                                         } else if !app.search_query_global.is_empty() {
-                                            // No results yet (failed/empty search): retry
+                                            // No matching results (failed/empty search): retry
                                             spawn_search(app, youtube_client);
                                         }
                                         continue;
@@ -531,7 +573,7 @@ async fn run_app(
                                 KeyCode::Char('G') if plain => app.move_to_bottom(),
                                 // Search tab Enter is handled above
                                 KeyCode::Enter if app.active_tab() != Tab::Search => {
-                                    play_selected(app, config)?;
+                                    play_selected(app, config, &player_errors_tx)?;
                                 }
                                 KeyCode::Char('/') if plain => {
                                     app.mode = UiMode::Search;
@@ -615,7 +657,15 @@ async fn run_app(
                     }
                 }
                 Event::Mouse(mouse) => {
-                    handle_mouse_event(mouse, app, config, youtube_client, list_area, tabs_area)?;
+                    handle_mouse_event(
+                        mouse,
+                        app,
+                        config,
+                        youtube_client,
+                        list_area,
+                        tabs_area,
+                        &player_errors_tx,
+                    )?;
                 }
                 _ => {}
             }
@@ -690,6 +740,7 @@ fn handle_tab_switch(app: &mut App, youtube_client: &YouTubeClient, tab: Tab) {
 /// * `youtube_client` - YouTube API client
 /// * `list_area` - Area of the video list widget
 /// * `tabs_area` - Area of the tabs widget
+/// * `player_errors` - Channel on which mpv exit failures are reported back
 ///
 /// # Returns
 /// * `Result<()>` - Success or error
@@ -705,6 +756,7 @@ fn handle_mouse_event(
     youtube_client: &YouTubeClient,
     list_area: Rect,
     tabs_area: Rect,
+    player_errors: &std::sync::mpsc::Sender<String>,
 ) -> anyhow::Result<()> {
     match mouse.kind {
         MouseEventKind::ScrollUp if app.mode == UiMode::List => {
@@ -749,7 +801,7 @@ fn handle_mouse_event(
                 if video_index < list_len {
                     if video_index == app.selected_index {
                         // Second click on the selected video: play it
-                        play_selected(app, config)?;
+                        play_selected(app, config, player_errors)?;
                     } else {
                         // First click: select only
                         app.selected_index = video_index;

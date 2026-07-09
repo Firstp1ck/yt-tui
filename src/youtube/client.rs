@@ -537,4 +537,51 @@ mod tests {
         let item: ApiActivityItem = serde_json::from_str(json).unwrap();
         assert_eq!(item.video_id(), Some("up456".to_string()));
     }
+
+    #[test]
+    fn test_activity_favorite_video_id() {
+        let json = r#"{
+            "id": "act3",
+            "snippet": {"publishedAt": "2024-01-01T00:00:00Z", "type": "favorite"},
+            "contentDetails": {
+                "favorite": {"resourceId": {"kind": "youtube#video", "videoId": "fav789"}}
+            }
+        }"#;
+        let item: ApiActivityItem = serde_json::from_str(json).unwrap();
+        assert_eq!(item.video_id(), Some("fav789".to_string()));
+    }
+
+    #[test]
+    fn test_activity_social_and_comment_video_id() {
+        let json = r#"{
+            "id": "act4",
+            "snippet": {"publishedAt": "2024-01-01T00:00:00Z", "type": "social"},
+            "contentDetails": {
+                "social": {"resourceId": {"kind": "youtube#video", "videoId": "soc012"}}
+            }
+        }"#;
+        let item: ApiActivityItem = serde_json::from_str(json).unwrap();
+        assert_eq!(item.video_id(), Some("soc012".to_string()));
+
+        let json = r#"{
+            "id": "act5",
+            "snippet": {"publishedAt": "2024-01-01T00:00:00Z", "type": "comment"},
+            "contentDetails": {
+                "comment": {"resourceId": {"kind": "youtube#video", "videoId": "com345"}}
+            }
+        }"#;
+        let item: ApiActivityItem = serde_json::from_str(json).unwrap();
+        assert_eq!(item.video_id(), Some("com345".to_string()));
+
+        // Non-video social posts have no videoId in their resourceId
+        let json = r#"{
+            "id": "act6",
+            "snippet": {"publishedAt": "2024-01-01T00:00:00Z", "type": "social"},
+            "contentDetails": {
+                "social": {"resourceId": {"kind": "youtube#channel", "channelId": "chan1"}}
+            }
+        }"#;
+        let item: ApiActivityItem = serde_json::from_str(json).unwrap();
+        assert_eq!(item.video_id(), None);
+    }
 }

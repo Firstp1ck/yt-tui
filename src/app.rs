@@ -81,6 +81,8 @@ pub struct App {
     pub search_query_global: String,
     /// Query used for the most recently started platform search
     pub last_search_query: Option<String>,
+    /// Query that produced the current `search_results` (None until a search completes)
+    pub search_results_query: Option<String>,
     /// Pending search task handle (for non-blocking search)
     pub search_task: Option<tokio::task::JoinHandle<anyhow::Result<Vec<Video>>>>,
     /// Pending history fetch task handle (for non-blocking history loading)
@@ -89,6 +91,10 @@ pub struct App {
     pub recommend_task: Option<tokio::task::JoinHandle<anyhow::Result<RecommendedFeed>>>,
     /// Whether the History tab needs a refetch (new videos watched this session)
     pub history_dirty: bool,
+    /// Bumped every time the watch history changes; used to detect stale fetches
+    pub history_generation: u64,
+    /// `history_generation` snapshot taken when the current history fetch started
+    pub history_fetch_generation: u64,
     /// When the current status message was set (for auto-expiry)
     status_set_at: Option<Instant>,
 }
@@ -119,10 +125,13 @@ impl App {
             history_videos: Vec::new(),
             search_query_global: String::new(),
             last_search_query: None,
+            search_results_query: None,
             search_task: None,
             history_task: None,
             recommend_task: None,
             history_dirty: false,
+            history_generation: 0,
+            history_fetch_generation: 0,
             status_set_at: None,
         }
     }
@@ -395,8 +404,10 @@ impl App {
         if let Some(video) = self.selected_video_from_tab() {
             let video_id = video.id.clone();
             self.history.mark_watched(&video_id);
-            // The History tab needs a refetch to include this video
+            // The History tab needs a refetch to include this video; the
+            // generation bump invalidates any fetch already in flight
             self.history_dirty = true;
+            self.history_generation += 1;
             if self.hide_watched && self.active_tab == Tab::CurrentView {
                 self.apply_filters();
             }
@@ -456,11 +467,13 @@ impl App {
     /// * `videos` - Videos from search
     ///
     /// # Details
-    /// Stores search results. Only resets the selected index when the Search
-    /// tab is active, so a completing search doesn't yank the selection on
-    /// another tab.
-    pub fn set_search_results(&mut self, videos: Vec<Video>) {
+    /// Stores search results together with the query that produced them, so
+    /// Enter can distinguish current results from stale ones. Only resets the
+    /// selected index when the Search tab is active, so a completing search
+    /// doesn't yank the selection on another tab.
+    pub fn set_search_results(&mut self, videos: Vec<Video>, query: Option<String>) {
         self.search_results = videos;
+        self.search_results_query = query;
         if self.active_tab == Tab::Search {
             self.selected_index = 0;
         }
@@ -472,12 +485,12 @@ impl App {
     /// * `videos` - Videos from history
     ///
     /// # Details
-    /// Stores history videos. Only resets the selected index when the History
-    /// tab is active, so a completing fetch doesn't yank the selection on
-    /// another tab.
+    /// Stores history videos. The dirty flag is managed by the caller (it must
+    /// only be cleared when the fetch generation is still current). Only
+    /// resets the selected index when the History tab is active, so a
+    /// completing fetch doesn't yank the selection on another tab.
     pub fn set_history_videos(&mut self, videos: Vec<Video>) {
         self.history_videos = videos;
-        self.history_dirty = false;
         if self.active_tab == Tab::History {
             self.selected_index = 0;
         }
