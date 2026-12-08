@@ -1,1 +1,1 @@
-fix: harden TUI input, history, playback, and YouTube fetching
+fix: resolve staged TUI and YouTube review findings

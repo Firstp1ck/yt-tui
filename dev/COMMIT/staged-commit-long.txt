@@ -1,14 +1,9 @@
-fix: harden TUI input, history, playback, and YouTube fetching
-- fix: route Search tab text input before list keybindings
-- fix: restore the terminal on panic and render status text visibly
-- fix: make mouse clicks use shared list scroll math and select before play
-- fix: run startup, search, and history fetches in background tasks
-- fix: refresh and cap watch history while tolerating corrupt history files
-- fix: refresh OAuth tokens and surface personalized-feed fallbacks
-- fix: parse live/day durations and Activity contentDetails safely
-- fix: launch mpv with quiet stdio, auto outputs, and child reaping
-- feat: add refresh and page/home/end navigation keybindings
-- feat: support max video height and YT_API_KEY configuration
-- docs: document updated keys, playback behavior, and review findings
-- ci: add formatting, clippy, and test workflow
-- chore: replace thiserror with json5 for JSONC config parsing
+fix: resolve staged TUI and YouTube review findings
+- fix: prevent Search tab Enter from playing stale in-flight results
+- fix: restore terminal state when alternate-screen setup fails
+- fix: keep history dirty when stale fetch generations complete
+- fix: report asynchronous mpv playback failures in the status bar
+- fix: distinguish unknown durations from live YouTube items
+- fix: parse favorite, comment, and social Activity video IDs
+- test: isolate config API-key overrides from ambient environment
+- docs: add staged implementation review findings and verification
