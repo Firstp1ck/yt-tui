@@ -168,35 +168,6 @@ impl History {
         self.watched_videos.contains(video_id)
     }
 
-    /// Get count of watched videos.
-    ///
-    /// # Returns
-    /// * `usize` - Number of watched videos
-    #[allow(dead_code)] // Useful for displaying statistics in UI
-    pub fn watched_count(&self) -> usize {
-        self.watched_videos.len()
-    }
-
-    /// Clear all history.
-    ///
-    /// # Details
-    /// Removes all watched video entries.
-    #[allow(dead_code)] // Useful for future "clear history" feature
-    pub fn clear(&mut self) {
-        self.watched_videos.clear();
-        self.watch_timestamps.clear();
-    }
-
-    /// Remove a video from history.
-    ///
-    /// # Arguments
-    /// * `video_id` - YouTube video ID to remove
-    #[allow(dead_code)] // Useful for "unwatch" feature
-    pub fn remove(&mut self, video_id: &str) {
-        self.watched_videos.remove(video_id);
-        self.watch_timestamps.remove(video_id);
-    }
-
     /// Get watched videos sorted by timestamp (newest first).
     ///
     /// # Returns
@@ -226,7 +197,6 @@ mod tests {
     #[test]
     fn test_history_new() {
         let history = History::default();
-        assert_eq!(history.watched_count(), 0);
         assert!(!history.is_watched("test_id"));
     }
 
@@ -235,7 +205,7 @@ mod tests {
         let mut history = History::default();
         history.mark_watched("test_id");
         assert!(history.is_watched("test_id"));
-        assert_eq!(history.watched_count(), 1);
+        assert_eq!(history.watched_videos.len(), 1);
     }
 
     #[test]
@@ -251,7 +221,7 @@ mod tests {
         assert!(history_path.exists());
 
         let loaded = History::load(&history_path).unwrap();
-        assert_eq!(loaded.watched_count(), 2);
+        assert_eq!(loaded.watched_videos.len(), 2);
         assert!(loaded.is_watched("video1"));
         assert!(loaded.is_watched("video2"));
     }
@@ -263,7 +233,7 @@ mod tests {
         fs::write(&history_path, "{ not valid json").unwrap();
 
         let loaded = History::load(&history_path).unwrap();
-        assert_eq!(loaded.watched_count(), 0);
+        assert_eq!(loaded.watched_videos.len(), 0);
         assert!(temp_dir.path().join("history.json.corrupt").exists());
         assert!(!history_path.exists());
     }
@@ -284,30 +254,5 @@ mod tests {
         let sorted = loaded.get_watched_videos_sorted();
         assert_eq!(sorted.len(), 1);
         assert_eq!(sorted[0].0, "legacy_id");
-    }
-
-    #[test]
-    fn test_history_clear() {
-        let mut history = History::default();
-        history.mark_watched("video1");
-        history.mark_watched("video2");
-        assert_eq!(history.watched_count(), 2);
-
-        history.clear();
-        assert_eq!(history.watched_count(), 0);
-        assert!(!history.is_watched("video1"));
-    }
-
-    #[test]
-    fn test_history_remove() {
-        let mut history = History::default();
-        history.mark_watched("video1");
-        history.mark_watched("video2");
-        assert_eq!(history.watched_count(), 2);
-
-        history.remove("video1");
-        assert_eq!(history.watched_count(), 1);
-        assert!(!history.is_watched("video1"));
-        assert!(history.is_watched("video2"));
     }
 }

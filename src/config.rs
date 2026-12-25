@@ -129,44 +129,6 @@ impl Config {
         Ok(config)
     }
 
-    /// Save configuration to file.
-    ///
-    /// # Arguments
-    /// * `path` - Optional path to config file. If None, uses default location.
-    ///
-    /// # Returns
-    /// * `Result<()>` - Success or error
-    ///
-    /// # Details
-    /// Creates config directory if it doesn't exist.
-    /// Writes to a temporary file and renames it into place so a crash
-    /// mid-write cannot corrupt the existing config.
-    #[allow(dead_code)] // Useful for saving config changes from within the app
-    pub fn save(&self, path: Option<&Path>) -> Result<()> {
-        let config_path = if let Some(p) = path {
-            p.to_path_buf()
-        } else {
-            Self::default_config_path()?
-        };
-
-        // Create parent directory if it doesn't exist
-        if let Some(parent) = config_path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("Failed to create config directory: {}", parent.display())
-            })?;
-        }
-
-        let json = serde_json::to_string_pretty(self).context("Failed to serialize config")?;
-
-        let tmp_path = config_path.with_extension("jsonc.tmp");
-        fs::write(&tmp_path, json)
-            .with_context(|| format!("Failed to write config file: {}", tmp_path.display()))?;
-        fs::rename(&tmp_path, &config_path)
-            .with_context(|| format!("Failed to replace config file: {}", config_path.display()))?;
-
-        Ok(())
-    }
-
     /// Get default configuration file path.
     ///
     /// # Returns
@@ -215,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn test_config_save_and_load() {
+    fn test_config_load() {
         let temp_dir = TempDir::new().unwrap();
         let config_path = temp_dir.path().join("config.jsonc");
 
@@ -225,8 +187,7 @@ mod tests {
             ..Config::default()
         };
 
-        config.save(Some(&config_path)).unwrap();
-        assert!(config_path.exists());
+        fs::write(&config_path, serde_json::to_string(&config).unwrap()).unwrap();
 
         // Bypass the ambient environment so the test is deterministic even
         // when YT_API_KEY is set in the shell/CI
@@ -244,7 +205,7 @@ mod tests {
             api_key: "file_key".to_string(),
             ..Config::default()
         };
-        config.save(Some(&config_path)).unwrap();
+        fs::write(&config_path, serde_json::to_string(&config).unwrap()).unwrap();
 
         let loaded =
             Config::load_with_api_key_override(Some(&config_path), Some("env_key".to_string()))
