@@ -1,9 +1,0 @@
-fix: resolve staged TUI and YouTube review findings
-- fix: prevent Search tab Enter from playing stale in-flight results
-- fix: restore terminal state when alternate-screen setup fails
-- fix: keep history dirty when stale fetch generations complete
-- fix: report asynchronous mpv playback failures in the status bar
-- fix: distinguish unknown durations from live YouTube items
-- fix: parse favorite, comment, and social Activity video IDs
-- test: isolate config API-key overrides from ambient environment
-- docs: add staged implementation review findings and verification

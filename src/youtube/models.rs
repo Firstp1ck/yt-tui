@@ -215,16 +215,10 @@ pub struct ApiStatistics {
 
 /// Activity item from activities.list (for recommendations).
 ///
-/// Note: in the Activity resource, `contentDetails` is a top-level sibling of
-/// `snippet`, not nested inside it.
+/// Only the referenced video is read, so the other response fields are left out.
+/// `contentDetails` is a top-level sibling of `snippet`, not nested inside it.
 #[derive(Debug, Deserialize)]
 pub struct ApiActivityItem {
-    /// Activity ID
-    #[allow(dead_code)] // Part of API response structure, may be used for debugging
-    pub id: String,
-    /// Snippet
-    #[allow(dead_code)] // Part of API response structure, may be used for filtering/sorting
-    pub snippet: ApiActivitySnippet,
     /// Content details carrying the referenced video, keyed by activity type
     #[serde(rename = "contentDetails")]
     pub content_details: Option<ApiActivityContentDetails>,
@@ -262,20 +256,6 @@ impl ApiActivityItem {
     }
 }
 
-/// Activity snippet.
-#[derive(Debug, Deserialize)]
-pub struct ApiActivitySnippet {
-    /// Published date
-    #[serde(rename = "publishedAt")]
-    #[allow(dead_code)] // Part of API response structure, may be used for filtering/sorting
-    pub published_at: String,
-    /// Activity type
-    #[serde(rename = "type")]
-    #[allow(dead_code)]
-    // Part of API response structure, may be used for filtering activity types
-    pub activity_type: String,
-}
-
 /// Activity content details, keyed by activity type.
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
@@ -303,10 +283,6 @@ pub struct ApiRecommendationDetails {
     /// Resource ID of recommended video
     #[serde(rename = "resourceId")]
     pub resource_id: ApiResourceId,
-    /// Reason for recommendation
-    #[allow(dead_code)]
-    // Part of API response structure, may be used for displaying recommendation reasons
-    pub reason: Option<String>,
 }
 
 /// Upload activity details.

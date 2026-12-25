@@ -61,27 +61,3 @@ pub fn open_in_mpv(video_url: &str, max_height: u32, error_notify: Sender<String
 
     Ok(())
 }
-
-/// Check if MPV is available in the system PATH.
-///
-/// # Returns
-/// * `bool` - True if MPV command is available
-///
-/// # Details
-/// Checks if `mpv --version` succeeds.
-#[allow(dead_code)] // Useful for startup validation and error messages
-pub fn is_mpv_available() -> bool {
-    Command::new("mpv").arg("--version").output().is_ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_is_mpv_available() {
-        // This test just checks that the function doesn't panic
-        // Actual result depends on system configuration
-        let _ = is_mpv_available();
-    }
-}
