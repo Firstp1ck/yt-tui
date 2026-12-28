@@ -359,7 +359,7 @@ impl YouTubeClient {
     ///
     /// # Details
     /// Uses videos.list endpoint to get full video details including duration and statistics.
-    async fn fetch_video_details(&self, video_ids: &[String]) -> Result<Vec<Video>> {
+    pub async fn fetch_video_details(&self, video_ids: &[String]) -> Result<Vec<Video>> {
         // YouTube API limits to 50 IDs per request
         let chunk_size = 50;
         let mut all_videos = Vec::new();
@@ -445,8 +445,6 @@ impl YouTubeClient {
         #[derive(Debug, serde::Deserialize)]
         struct ApiSearchItem {
             id: ApiSearchItemId,
-            #[allow(dead_code)] // Snippet is part of API response but we only need the video ID
-            snippet: crate::youtube::models::ApiSnippet,
         }
 
         #[derive(Debug, serde::Deserialize)]
@@ -473,23 +471,6 @@ impl YouTubeClient {
 
         // Fetch full video details
         self.fetch_video_details(&video_ids).await
-    }
-
-    /// Fetch video details for history videos.
-    ///
-    /// # Arguments
-    /// * `video_ids` - List of video IDs from history
-    ///
-    /// # Returns
-    /// * `Result<Vec<Video>>` - List of video details
-    ///
-    /// # Details
-    /// Reuses fetch_video_details to get full video information.
-    pub async fn fetch_history_videos(&self, video_ids: &[String]) -> Result<Vec<Video>> {
-        if video_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.fetch_video_details(video_ids).await
     }
 }
 

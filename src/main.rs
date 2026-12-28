@@ -304,7 +304,7 @@ fn spawn_history_fetch(app: &mut App, youtube_client: &YouTubeClient) {
     let video_ids: Vec<String> = recent.iter().map(|(id, _)| id.clone()).collect();
     let client = youtube_client.clone();
     app.history_task = Some(tokio::spawn(async move {
-        let mut videos = client.fetch_history_videos(&video_ids).await?;
+        let mut videos = client.fetch_video_details(&video_ids).await?;
         let timestamps: std::collections::HashMap<String, String> = recent.into_iter().collect();
         history::sort_videos_by_watch_time(&mut videos, &timestamps);
         Ok(videos)
